@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""pasar: files and text between your computer and your phone, with a QR code."""
+import argparse, html, json, os, re, secrets, shutil, socket, subprocess, sys
+import tempfile, threading, time, zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+VERSION = "0.1.0"
+PORT = 8765
+MAX_TEXT = 1_000_000
+
+ES = {
+    "scan": "Escanea el código con el móvil (misma wifi)",
+    "saving": "Lo que envíes desde el móvil se guarda en",
+    "stop": "Ctrl+C para terminar", "bye": "Cerrado.",
+    "expired": "Cerrado por inactividad.", "done": "Todo descargado. Cerrado.",
+    "sent": "descargado", "got": "recibido", "text": "texto recibido",
+    "copied": "(copiado al portapapeles)",
+    "missing": "No existe", "empty": "El portapapeles no tiene texto.",
+    "file1": "Archivo recibido", "fileN": "{} archivos recibidos", "textin": "Texto recibido",
+    "open": "Abrir", "show": "Ver en la carpeta",
+    "menu": "Pasar al móvil", "receive": "Pasa archivos y texto entre el ordenador y el móvil",
+    "noterm": "No encuentro ninguna terminal.", "hold": "Pulsa Enter para cerrar.",
+    "installed": "Listo: icono en el menú y clic derecho en Dolphin y Thunar.", "removed": "Integración quitada.",
+    "nonet": "No encuentro tu red local. Conéctate a la wifi o usa --ip.",
+    "nobind": "No puedo abrir el servidor en", "zip": "Comprimiendo",
+    "firewall": "¿El móvil no carga la página? Tienes ufw activo y puede estar bloqueándola.\n  Para permitirla solo desde tu red local:",
+    "connected": "Conectado con",
+    "download": "Descargar en el móvil", "upload": "Enviar al ordenador",
+    "choose": "Elegir archivos", "message": "Escribe un texto o pega un enlace",
+    "send": "Enviar texto", "copy": "Copiar", "ok": "Enviado",
+    "fail": "No se pudo enviar", "shared": "Texto del ordenador", "copydone": "Copiado",
+}
+EN = {
+    "scan": "Scan the code with your phone (same Wi-Fi)",
+    "saving": "Files sent from the phone are saved in",
+    "stop": "Ctrl+C to stop", "bye": "Closed.",
+    "expired": "Closed after inactivity.", "done": "Everything downloaded. Closed.",
+    "sent": "downloaded", "got": "received", "text": "text received",
+    "copied": "(copied to the clipboard)",
+    "missing": "Not found", "empty": "There is no text in the clipboard.",
+    "file1": "File received", "fileN": "{} files received", "textin": "Text received",
+    "open": "Open", "show": "Show in folder",
+    "menu": "Send to phone", "receive": "Move files and text between your computer and your phone",
+    "noterm": "Cannot find a terminal.", "hold": "Press Enter to close.",
+    "installed": "Done: app menu icon and right-click in Dolphin and Thunar.", "removed": "Integration removed.",
+    "nonet": "Cannot find your local network. Connect to Wi-Fi or use --ip.",
+    "nobind": "Cannot open the server on", "zip": "Compressing",
+    "firewall": "Phone not loading the page? ufw is active and may be blocking it.\n  To allow it from your local network only:",
+    "connected": "Connected to",
+    "download": "Download to your phone", "upload": "Send to the computer",
+    "choose": "Choose files", "message": "Type some text or paste a link",
+    "send": "Send text", "copy": "Copy", "ok": "Sent",
+    "fail": "Could not send", "shared": "Text from the computer", "copydone": "Copied",
+}
+_lang = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", "")
+T = ES if _lang.startswith("es") else EN
+
+
+# ---------- QR (byte mode, error correction M, versions 1-6) ----------
+# version: (data codewords, EC codewords per block, blocks)
+_QR = {1: (16, 10, 1), 2: (28, 16, 1), 3: (44, 26, 1),
+       4: (64, 18, 2), 5: (86, 24, 2), 6: (108, 16, 4)}
+_MASKS = [lambda x, y: (x + y) % 2, lambda x, y: y % 2, lambda x, y: x % 3,
+          lambda x, y: (x + y) % 3, lambda x, y: (x // 3 + y // 2) % 2,
+          lambda x, y: x * y % 2 + x * y % 3,
+          lambda x, y: (x * y % 2 + x * y % 3) % 2,
+          lambda x, y: ((x + y) % 2 + x * y % 3) % 2]
+
+
+def _mul(a, b):
+    r = 0
+    while b:
+        if b & 1:
+            r ^= a
+        a = a << 1 ^ (0x11D if a & 0x80 else 0)
+        b >>= 1
+    return r
+
+
+def _ecc(data, n):
+    gen, root = [1], 1
+    for _ in range(n):
+        gen = [a ^ _mul(b, root) for a, b in zip(gen + [0], [0] + gen)]
+        root = _mul(root, 2)
+    rem = [0] * n
+    for byte in data:
+        f = byte ^ rem[0]
+        rem = [r ^ _mul(g, f) for r, g in zip(rem[1:] + [0], gen[1:])]
+    return rem
+
+
+def qr_matrix(text):
+    """Return the QR code as rows of booleans (True = dark)."""
+    raw = text.encode()
+    version = next((v for v, q in _QR.items() if len(raw) + 2 <= q[0]), None)
+    if version is None:
+        raise ValueError("text too long for a QR code")
+    ndata, necc, nblocks = _QR[version]
+    bits = "0100" + f"{len(raw):08b}" + "".join(f"{b:08b}" for b in raw) + "0000"
+    data = [int(bits[i:i + 8], 2) for i in range(0, len(bits), 8)]
+    data += [0xEC if i % 2 == 0 else 0x11 for i in range(ndata - len(data))]
+    size_b = ndata // nblocks
+    blocks = [data[i * size_b:(i + 1) * size_b] for i in range(nblocks)]
+    words = [w for col in zip(*blocks) for w in col]
+    words += [w for col in zip(*(_ecc(b, necc) for b in blocks)) for w in col]
+    stream = "".join(f"{w:08b}" for w in words)
+
+    n = 17 + 4 * version
+    grid = [[False] * n for _ in range(n)]
+    fixed = [[False] * n for _ in range(n)]
+
+    def put(x, y, dark):
+        if 0 <= x < n and 0 <= y < n:
+            grid[y][x], fixed[y][x] = bool(dark), True
+
+    for i in range(n):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (n - 4, 3), (3, n - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                put(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    if version > 1:
+        c = 4 * version + 10
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                put(c + dx, c + dy, max(abs(dx), abs(dy)) != 1)
+
+    def put_format(mask):
+        rem = mask
+        for _ in range(10):
+            rem = rem << 1 ^ (rem >> 9) * 0x537
+        value = (mask << 10 | rem) ^ 0x5412
+        bit = [value >> i & 1 for i in range(15)]
+        for i in range(6):
+            put(8, i, bit[i])
+        put(8, 7, bit[6]); put(8, 8, bit[7]); put(7, 8, bit[8])
+        for i in range(9, 15):
+            put(14 - i, 8, bit[i])
+        for i in range(8):
+            put(n - 1 - i, 8, bit[i])
+        for i in range(8, 15):
+            put(8, n - 15 + i, bit[i])
+        put(8, n - 8, 1)
+
+    put_format(0)
+    free, up = [], True
+    for right in (c if c > 6 else c - 1 for c in range(n - 1, 0, -2)):
+        for y in (range(n - 1, -1, -1) if up else range(n)):
+            free += [(x, y) for x in (right, right - 1) if not fixed[y][x]]
+        up = not up
+    stream = stream.ljust(len(free), "0")
+
+    def paint(mask):
+        for (x, y), b in zip(free, stream):
+            grid[y][x] = (b == "1") != (_MASKS[mask](x, y) == 0)
+        put_format(mask)
+
+    def penalty():
+        score = 0
+        for rows in (grid, list(zip(*grid))):
+            for row in rows:
+                line = "".join("1" if c else "0" for c in row)
+                score += sum(len(m[0]) - 2 for m in re.finditer(r"0{5,}|1{5,}", line))
+                score += 40 * (line.count("10111010000") + line.count("00001011101"))
+        for y in range(n - 1):
+            for x in range(n - 1):
+                score += 3 * (grid[y][x] == grid[y][x + 1] == grid[y + 1][x] == grid[y + 1][x + 1])
+        return score
+
+    scores = []
+    for mask in range(8):
+        paint(mask)
+        scores.append(penalty())
+    paint(scores.index(min(scores)))
+    return grid
+
+
+def qr_terminal(text, border=4):
+    grid = qr_matrix(text)
+    n = len(grid) + 2 * border
+    full = [[False] * n for _ in range(border)]
+    full += [[False] * border + row + [False] * border for row in grid]
+    full += [[False] * n for _ in range(border + 1)]
+    out = []
+    for y in range(0, n, 2):
+        cells = "".join(" ▄▀█"[2 * a + b] for a, b in zip(full[y], full[y + 1]))
+        out.append("  \033[38;5;16;48;5;231m" + cells + "\033[0m")
+    return "\n".join(out)
+
+
+# ---------- helpers ----------
+def clean(text):
+    """Drop control characters so a phone cannot send terminal escape codes."""
+    return "".join(c for c in text if c in "\n\t" or c.isprintable())
+
+
+def safe_name(name):
+    name = clean(name.replace("\\", "/").split("/")[-1]).replace("\n", " ").replace("\t", " ")
+    name = name.strip().lstrip(".")
+    stem, ext = os.path.splitext(name)
+    while len((stem + ext).encode()) > 200:
+        stem, ext = (stem[:-1], ext) if stem else ("", ext[:-1])
+    return stem + ext or "archivo"
+
+
+def store(tmp, folder, name):
+    """Move tmp into folder without ever replacing an existing file."""
+    stem, ext = os.path.splitext(name)
+    i = 0
+    while True:
+        target = folder / (f"{stem} ({i}){ext}" if i else name)
+        try:
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        except FileExistsError:
+            i += 1
+            continue
+        os.chmod(tmp, os.stat(target).st_mode & 0o777)
+        os.replace(tmp, target)
+        return target
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
+def local_ip():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))  # UDP: picks a route, sends nothing
+            return s.getsockname()[0]
+        except OSError:
+            return None
+
+
+def downloads_dir():
+    try:
+        out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True).stdout.strip()
+        if out and Path(out).is_dir():
+            return Path(out)
+    except OSError:
+        pass
+    return Path.cwd()
+
+
+def clipboard_read():
+    for cmd in (["wl-paste", "--no-newline", "--type", "text"], ["xclip", "-o", "-selection", "clipboard"]):
+        if shutil.which(cmd[0]):
+            r = subprocess.run(cmd, capture_output=True)
+            if r.returncode == 0:
+                return r.stdout.decode(errors="replace")
+    return ""
+
+
+def clipboard_write(text):
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        if shutil.which(cmd[0]):
+            try:
+                return subprocess.run(cmd, input=text.encode(), stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return False
+
+
+def zip_folder(folder, workdir):
+    target = Path(tempfile.mkdtemp(dir=workdir)) / (folder.name + ".zip")
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+        for root, _, names in os.walk(folder):
+            for name in names:
+                p = Path(root) / name
+                if p.is_file():
+                    z.write(p, p.relative_to(folder.parent))
+    return target
+
+
+# ---------- web page ----------
+PAGE = """<!DOCTYPE html><html lang="@lang"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>pasar</title>
+<link rel="icon" href="data:,"><style>
+:root{color-scheme:light dark;--bg:#ececea;--card:#fafaf8;--fg:#111;--dim:#62625e;--line:#d3d3cf;--off:#d5d5d1;--on:#fff;--red:#d71921}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--card:#131313;--fg:#f4f4f2;--dim:#9c9c98;--line:#2c2c2c;--off:#242424;--on:#000;--red:#ff3b42}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:34rem;padding:2rem 1rem 3rem;background:var(--bg);color:var(--fg);font:1rem/1.5 system-ui,sans-serif}
+header{margin:0 .25rem 2rem}h1{margin:0}h1 svg{display:block;width:100%;max-width:21rem;height:auto;fill:var(--off)}h1 .on{fill:var(--fg)}h1 .end{fill:var(--red)}
+.host{margin:1rem 0 0;color:var(--dim);overflow-wrap:anywhere}.host b{color:var(--fg);font-weight:600}
+section{background:var(--card);border-radius:24px;padding:1.25rem;margin-bottom:.75rem}
+h2{font-size:1.125rem;line-height:1.3;font-weight:600;margin:0 0 1rem}
+a.file{display:grid;grid-template-columns:3rem 1fr 2.75rem;gap:.85rem;align-items:center;padding:.6rem 0;color:inherit;text-decoration:none}
+.ext{display:grid;place-items:center;height:3rem;border-radius:12px;background:var(--bg);font:600 .75rem ui-monospace,monospace}
+.name{overflow-wrap:anywhere;font-weight:500;line-height:1.35}.dim{display:block;color:var(--dim);font-size:.875rem;font-weight:400}
+.get{display:grid;place-items:center;height:2.75rem;border-radius:50%;background:var(--fg);color:var(--on)}
+svg.i{width:1.25rem;height:1.25rem;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+textarea{display:block;width:100%;min-height:5.5rem;margin-bottom:.6rem;padding:.85rem 1rem;border:1px solid var(--line);border-radius:16px;background:transparent;color:inherit;font:inherit;resize:vertical}
+textarea::placeholder{color:var(--dim);opacity:1}
+button{display:block;width:100%;min-height:3rem;padding:.7rem;border:1px solid var(--fg);border-radius:99px;background:transparent;color:var(--fg);font:inherit;font-weight:600;cursor:pointer}
+.pick{display:flex;gap:.75rem;align-items:center;justify-content:center;min-height:6.5rem;margin-bottom:.75rem;border-radius:16px;background:var(--fg);color:var(--on);font-size:1.0625rem;font-weight:600;cursor:pointer}
+button:active,.pick:active,a.file:active{opacity:.65}
+.pick:focus-within,:focus-visible{outline:3px solid var(--red);outline-offset:3px}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:grid;grid-template-columns:1fr auto;gap:.2rem 1rem;padding:.5rem 0 .9rem}.row .name{min-width:0}
+.bar{grid-column:1/-1;height:8px;background:radial-gradient(circle,var(--off) 2.6px,transparent 3px) 0/8px 8px}
+.bar i{display:block;height:8px;width:0;background:radial-gradient(circle,var(--fg) 2.6px,transparent 3px) 0/8px 8px}
+.bad .dim{color:var(--red)}
+</style></head><body><header><h1>@logo</h1><p class="host">@connected <b>@host</b></p></header>@shared @files
+<section><h2>@upload</h2><label class="pick">@up @choose<input id="f" type="file" multiple></label>
+<div id="log" aria-live="polite"></div>
+<textarea id="t" aria-label="@message" placeholder="@message"></textarea><button id="s">@send</button></section>
+<script>
+const L=@labels,$=i=>document.getElementById(i);
+function el(c,t=''){const e=document.createElement('div');e.className=c;e.textContent=t;return e}
+function push(url,body,label){return new Promise(done=>{
+ const row=el('row'),st=el('dim','0 %'),bar=el('bar'),fill=document.createElement('i');
+ bar.append(fill);row.append(el('name',label),st,bar);$('log').append(row);
+ const x=new XMLHttpRequest();x.open('POST',url);
+ x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.floor(100*e.loaded/e.total);fill.style.width=p+'%';st.textContent=p+' %'}};
+ x.onloadend=()=>{const ok=x.status==200;if(ok)fill.style.width='100%';else row.classList.add('bad');
+  st.textContent=ok?L.ok:L.fail;done(ok)};x.send(body)})}
+$('f').onchange=async e=>{const fs=[...e.target.files];e.target.value='';
+ for(const f of fs)await push('upload?name='+encodeURIComponent(f.name),f,f.name)};
+$('s').onclick=async()=>{const v=$('t').value;if(v&&await push('text',v,v.slice(0,60)))$('t').value=''};
+if($('c'))$('c').onclick=()=>{$('x').select();document.execCommand('copy');$('c').textContent=L.copydone};
+</script></body></html>"""
+
+# 5x7 dot-matrix letters, one number per row
+_DOTS = {"p": (30, 17, 17, 30, 16, 16, 16), "a": (14, 17, 17, 31, 17, 17, 17),
+         "s": (15, 16, 16, 14, 1, 1, 30), "r": (30, 17, 17, 30, 20, 18, 17)}
+
+
+def logo():
+    word, dots = "pasar", []
+    cols = 6 * len(word) + 1
+    for y in range(7):
+        row = "".join(f"{_DOTS[c][y]:05b}0" for c in word) + ("1" if y == 6 else "0")
+        for x, bit in enumerate(row):
+            cls = ' class="end"' if x == cols - 1 and bit == "1" else ' class="on"' if bit == "1" else ""
+            dots.append(f'<circle{cls} cx="{x * 10 + 5}" cy="{y * 10 + 5}" r="4"/>')
+    return f'<svg viewBox="0 0 {cols * 10} 70" role="img" aria-label="pasar">{"".join(dots)}</svg>'
+
+
+def arrow(d):
+    return f'<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="{d}"/></svg>'
+
+
+DOWN, UP = arrow("M12 4v15M5 12l7 7 7-7"), arrow("M12 20V5M5 12l7-7 7 7")
+
+
+def render(app, lang):
+    t = ES if lang == "es" else EN
+    e = html.escape
+    shared = files = ""
+    if app.text:
+        shared = (f'<section><h2>{t["shared"]}</h2><textarea id="x" readonly aria-label="{t["shared"]}">\n'
+                  f'{e(app.text)}</textarea><button id="c">{t["copy"]}</button></section>')
+    if app.files:
+        rows = "".join(
+            f'<a class="file" href="file/{i}" download><span class="ext">{e(p.suffix[1:5].upper() or "·")}</span>'
+            f'<span class="name">{e(p.name)}<span class="dim">{human(p.stat().st_size)}</span></span>'
+            f'<span class="get">{DOWN}</span></a>' for i, p in enumerate(app.files))
+        files = f'<section><h2>{t["download"]}</h2>{rows}</section>'
+    values = {"lang": lang, "shared": shared, "files": files, "logo": logo(), "up": UP,
+              "host": e(socket.gethostname()),
+              "labels": json.dumps({k: t[k] for k in ("ok", "fail", "copydone")}),
+              **{k: t[k] for k in ("connected", "upload", "choose", "message", "send")}}
+    return re.sub(r"@(%s)\b" % "|".join(values), lambda m: values[m[1]], PAGE)
+
+
+# ---------- server ----------
+class App:
+    def __init__(self, files, text, folder, once=False):
+        self.files, self.text, self.folder, self.once = files, text, folder, once
+        self.token = secrets.token_urlsafe(9)
+        self.last, self.active, self.seen = time.monotonic(), 0, False
+        self.received = []  # waiting to be notified
+        self.fetched, self.lock, self.finished = set(), threading.Lock(), threading.Event()
+
+    def log(self, message):
+        with self.lock:
+            print("  " + message, flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 60
+
+    def log_message(self, *args):
+        pass
+
+    def route(self):
+        """Return the path after the secret token, or None if it is wrong."""
+        parts = urlsplit(self.path).path.split("/", 2)
+        if len(parts) == 3 and secrets.compare_digest(parts[1].encode(), self.server.app.token.encode()):
+            return parts[2]
+        return None
+
+    def reply(self, code, body=b"", kind="text/plain; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def handle_request(self, action):
+        app, path = self.server.app, self.route()
+        if path is None:
+            return self.reply(404)
+        with app.lock:
+            app.seen, app.active = True, app.active + 1
+        try:
+            action(app, path)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        finally:
+            with app.lock:
+                app.active -= 1
+                app.last = time.monotonic()
+
+    def do_GET(self):
+        self.handle_request(self.get)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        self.handle_request(self.post)
+
+    def get(self, app, path):
+        if path == "":
+            lang = "es" if self.headers.get("Accept-Language", "").lower().startswith("es") else "en"
+            return self.reply(200, render(app, lang).encode(), "text/html; charset=utf-8")
+        m = re.fullmatch(r"file/([0-9]{1,6})", path)
+        if not m or int(m[1]) >= len(app.files):
+            return self.reply(404)
+        index = int(m[1])
+        item = app.files[index]
+        try:
+            f = open(item, "rb")
+        except OSError:
+            return self.reply(404)
+        with f:
+            left = os.fstat(f.fileno()).st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(left))
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(item.name, safe=""))
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            while left and (chunk := f.read(min(left, 1 << 18))):
+                self.wfile.write(chunk)
+                left -= len(chunk)
+        if left:
+            return
+        app.log(f"↓ {clean(item.name)} {T['sent']}")
+        app.fetched.add(index)
+        if app.once and len(app.fetched) == len(app.files):
+            app.finished.set()
+
+    def post(self, app, path):
+        try:
+            size = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            size = -1
+        if size < 0:
+            return self.reply(411)
+        if path == "text":
+            if size > MAX_TEXT:
+                return self.reply(413)
+            text = clean(self.rfile.read(size).decode(errors="replace"))
+            note = T["copied"] if clipboard_write(text) else ""
+            app.log(f"✎ {T['text']} {note}\n    " + text.replace("\n", "\n    "))
+            app.received.append(text)
+            return self.reply(200)
+        if path != "upload":
+            return self.reply(404)
+        if size > shutil.disk_usage(app.folder).free:
+            return self.reply(507)
+        name = safe_name(parse_qs(urlsplit(self.path).query).get("name", [""])[0])
+        fd, tmp = tempfile.mkstemp(prefix=".pasar-", dir=app.folder)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                left = size
+                while left and (chunk := self.rfile.read(min(left, 1 << 18))):
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                raise ConnectionError("upload interrupted")
+            target = store(tmp, app.folder, name)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        app.log(f"↑ {target} {T['got']} ({human(size)})")
+        app.received.append(target)
+        self.reply(200)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+# ---------- desktop notifications ----------
+# Runs detached, so the buttons still work after pasar has closed.
+_NOTIFY = """title=$1 body=$2 target=$3 uris=$4 folder=$5 open=$6 show=$7
+set -- --app-name=pasar --icon=pasar
+[ -n "$target" ] && set -- "$@" --action=open="$open"
+[ -n "$uris" ] && set -- "$@" --action=show="$show"
+choice=$(notify-send "$@" -- "$title" "$body") || notify-send -- "$title" "$body"
+case $choice in
+open) xdg-open "$target" ;;
+show) gdbus call --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 \\
+  --method org.freedesktop.FileManager1.ShowItems "$uris" "" || xdg-open "$folder" ;;
+esac"""
+
+
+def plain_body():
+    """True if the notification service shows the body as is, without HTML-like markup."""
+    try:
+        out = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                              "--object-path", "/org/freedesktop/Notifications",
+                              "--method", "org.freedesktop.Notifications.GetCapabilities"],
+                             capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "'body'" in out and "'body-markup'" not in out
+
+
+def notify(items):
+    """Show one notification for everything received: paths and text strings."""
+    if not shutil.which("notify-send"):
+        return
+    paths = [i for i in items if isinstance(i, Path)]
+    jobs = []
+    if paths:
+        title = T["file1"] if len(paths) == 1 else T["fileN"].format(len(paths))
+        body = "\n".join(p.name for p in paths[:3]) + ("\n…" if len(paths) > 3 else "")
+        uris = "[" + ", ".join(f"'{p.as_uri()}'" for p in paths[:50]) + "]"
+        jobs.append((title, body, str(paths[0]) if len(paths) == 1 else "", uris, str(paths[0].parent)))
+    for text in [i for i in items if isinstance(i, str)][-1:]:
+        link = text.strip() if re.fullmatch(r"https?://\S+", text.strip()) else ""
+        jobs.append((T["textin"], text[:200], link, "", ""))
+    plain = plain_body()
+    for title, body, *rest in jobs:
+        body = body if plain else html.escape(body, quote=False)
+        subprocess.Popen(["sh", "-c", _NOTIFY, "pasar", title, body, *rest,
+                          T["open"], T["show"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# ---------- desktop integration ----------
+TERMINALS = {"kitty": ["--class", "pasar", "-o", "font_size=9"], "foot": [], "alacritty": ["-e"], "ghostty": ["-e"],
+             "konsole": ["-e"], "gnome-terminal": ["--"], "ptyxis": ["--"], "wezterm": ["start", "--"],
+             "xfce4-terminal": ["-x"], "xterm": ["-e"]}
+
+
+def command_path():
+    """Absolute path to this program, keeping symlinks such as ~/.local/bin/pasar."""
+    here = os.path.abspath(__file__)
+    found = shutil.which("pasar")
+    return os.path.abspath(found) if found and os.path.realpath(found) == os.path.realpath(here) else here
+
+
+def open_window(args):
+    """Run pasar again inside a new terminal window."""
+    wanted = os.path.basename(os.environ.get("TERMINAL", ""))
+    for name in [wanted] * (wanted in TERMINALS) + list(TERMINALS):
+        if shutil.which(name):
+            os.execvp(name, [name, *TERMINALS[name], command_path(), "--hold", *args])
+    sys.exit(T["noterm"])
+
+
+def icon():
+    dots = "".join(f'<circle cx="{39 + x * 12.5}" cy="{26.5 + y * 12.5}" r="5" fill="#fff"/>'
+                   for y, row in enumerate(_DOTS["p"]) for x in range(5) if row >> (4 - x) & 1)
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" '
+            f'fill="#111"/>{dots}<circle cx="89" cy="101.5" r="5" fill="#ff3b42"/></svg>\n')
+
+
+UCA = re.compile(r"\s*<action>(?:(?!</action>).)*<unique-id>pasar-send</unique-id>.*?</action>", re.S)
+
+
+def integrate(install):
+    """Add or remove the app menu icon and the Dolphin and Thunar right-click entries."""
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    cmd = command_path()
+    quoted = '"' + re.sub(r'(["`$\\])', r"\\\\\1", cmd).replace("%", "%%") + '"'
+    menu = data / "kio/servicemenus/pasar.desktop"
+    files = {
+        data / "icons/hicolor/scalable/apps/pasar.svg": icon(),
+        data / "applications/pasar.desktop":
+            "[Desktop Entry]\nType=Application\nName=pasar\n"
+            f"Comment={EN['receive']}\nComment[es]={ES['receive']}\n"
+            f"Exec={quoted} --window %F\nIcon=pasar\nTerminal=false\nCategories=Network;FileTransfer;\n"
+            "Keywords=qr;phone;móvil;wifi;\n",
+        menu:
+            "[Desktop Entry]\nType=Service\nX-KDE-ServiceTypes=KonqPopupMenu/Plugin\n"
+            "MimeType=application/octet-stream;inode/directory;\nActions=send;\nX-KDE-Priority=TopLevel\n\n"
+            f"[Desktop Action send]\nName={EN['menu']}\nName[es]={ES['menu']}\nIcon=pasar\n"
+            f"Exec={quoted} --window %F\n",
+    }
+    for path, content in files.items():
+        if install:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        elif path.exists():
+            path.unlink()
+    if install:
+        menu.chmod(0o755)  # Dolphin ignores user menus that are not executable
+
+    uca = config / "Thunar/uca.xml"
+    system = Path("/etc/xdg/Thunar/uca.xml")
+    source = uca if uca.exists() else system if install and shutil.which("thunar") and system.exists() else None
+    if source:
+        old = source.read_text()
+        new = UCA.sub("", old)
+        if install and "</actions>" in new:
+            import shlex
+            action = ("\n<action>\n\t<icon>pasar</icon>\n"
+                      f"\t<name>{T['menu']}</name>\n\t<unique-id>pasar-send</unique-id>\n"
+                      f"\t<command>{html.escape(shlex.quote(cmd).replace('%', '%%'))} --window %F</command>\n"
+                      "\t<description></description>\n\t<patterns>*</patterns>\n\t<directories/>\n\t<audio-files/>\n"
+                      "\t<image-files/>\n\t<other-files/>\n\t<text-files/>\n\t<video-files/>\n</action>\n")
+            head, tail = new.rsplit("</actions>", 1)
+            new = head.rstrip() + action + "</actions>" + tail
+        if new != old:
+            uca.parent.mkdir(parents=True, exist_ok=True)
+            if uca.exists():
+                shutil.copy2(uca, uca.with_name("uca.xml.pasar-backup"))
+            tmp = uca.with_name("uca.xml.pasar-new")
+            tmp.write_text(new)
+            os.replace(tmp, uca)
+    for tool in (["update-desktop-database", str(data / "applications")], ["kbuildsycoca6"]):
+        if shutil.which(tool[0]):
+            subprocess.run(tool, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(T["installed"] if install else T["removed"])
+
+
+def ufw_active():
+    try:
+        return "ENABLED=yes" in Path("/etc/ufw/ufw.conf").read_text()
+    except OSError:
+        return False
+
+
+def main():
+    es = T is ES
+    p = argparse.ArgumentParser(prog="pasar", description=(
+        "Pasa archivos y texto entre el ordenador y el móvil con un QR." if es else
+        "Move files and text between your computer and your phone with a QR code."))
+    h = (lambda a, b: a if es else b)
+    p.add_argument("files", nargs="*", help=h("archivos o carpetas (nada: solo recibir)", "files or folders (none: just receive)"))
+    p.add_argument("-t", "--text", help=h("texto para el móvil", "text for the phone"))
+    p.add_argument("-c", "--clipboard", action="store_true", help=h("pasar el portapapeles", "share the clipboard"))
+    p.add_argument("-d", "--dir", type=Path, help=h("dónde guardar lo recibido", "where to save received files"))
+    p.add_argument("-1", "--once", action="store_true", help=h("cerrar al descargarse todo", "close once everything is downloaded"))
+    p.add_argument("--minutes", type=float, default=10, help=h("minutos sin uso antes de cerrar (10)", "idle minutes before closing (10)"))
+    p.add_argument("--port", type=int, default=PORT, help=h("puerto", "port") + f" ({PORT})")
+    p.add_argument("--ip", help=h("dirección que se anuncia", "address to use"))
+    p.add_argument("--version", action="version", version=VERSION)
+    p.add_argument("--window", action="store_true", help=h("abrir en una ventana nueva", "open in a new window"))
+    p.add_argument("--hold", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--install", action="store_true", help=h("añadir icono y clic derecho", "add icon and right-click entries"))
+    p.add_argument("--uninstall", action="store_true", help=h("quitarlos", "remove them"))
+    a = p.parse_args()
+    if a.install or a.uninstall:
+        return integrate(a.install)
+    if a.window:
+        return open_window([x for x in sys.argv[1:] if x != "--window"])
+    try:
+        run(a)
+    except SystemExit as err:
+        if a.hold and err.code:
+            print(f"\n  {err.code}\n\n  {T['hold']}", flush=True)
+            sys.stdin.readline()
+        raise
+
+
+def run(a):
+
+    folder = (a.dir or downloads_dir()).expanduser().resolve()
+    if not folder.is_dir():
+        sys.exit(f"{T['missing']}: {folder}")
+    paths = [Path(f).expanduser().resolve() for f in a.files]
+    for path in paths:
+        if not path.exists():
+            sys.exit(f"{T['missing']}: {path}")
+    text = a.text or ""
+    if a.clipboard and not (text := clipboard_read()):
+        sys.exit(T["empty"])
+    ip = a.ip or local_ip()
+    if not ip:
+        sys.exit(T["nonet"])
+
+    with tempfile.TemporaryDirectory(prefix="pasar-") as work:
+        files = []
+        for path in paths:
+            if path.is_dir():
+                print(f"  {T['zip']} {path.name}…", flush=True)
+                path = zip_folder(path, work)
+            files.append(path)
+        app = App(files, text, folder, a.once and bool(files))
+        try:
+            server = Server((ip, a.port), Handler)
+        except OSError:
+            try:
+                server = Server((ip, 0), Handler)
+            except OSError as err:
+                sys.exit(f"{T['nobind']} {ip}: {err}")
+        server.app = app
+        port = server.server_address[1]
+        url = f"http://{ip}:{port}/{app.token}/"
+        if a.hold:
+            time.sleep(0.4)  # let a tiling window manager settle the window size
+        info = f"  {T['scan']}\n  {url}\n\n  {T['saving']} {folder}\n  {T['stop']}\n"
+        if sys.stdout.isatty() and shutil.get_terminal_size().lines < 32:
+            print(f"{info}\n{qr_terminal(url, 2)}", flush=True)  # small window: keep the code in view
+        else:
+            print(f"\n{qr_terminal(url)}\n\n{info}", flush=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        start, hinted = time.monotonic(), False
+        try:
+            while not app.finished.wait(0.5):
+                now = time.monotonic()
+                if not hinted and not app.seen and now - start > 15:
+                    hinted = True
+                    if ufw_active():
+                        net = ip.rsplit(".", 1)[0] + ".0/24"
+                        app.log(f"{T['firewall']}\n  sudo ufw allow from {net} to any port {port} proto tcp\n")
+                if app.received and not app.active and now - app.last > 1:  # group several files
+                    items, app.received = app.received, []
+                    notify(items)
+                if not app.active and now - app.last > a.minutes * 60:
+                    print("  " + T["expired"])
+                    break
+            else:
+                print("  " + T["done"])
+        except KeyboardInterrupt:
+            print("\n  " + T["bye"])
+        server.shutdown()
+        if app.received:
+            notify(app.received)
+
+
+if __name__ == "__main__":
+    main()
