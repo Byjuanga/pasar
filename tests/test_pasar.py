@@ -83,13 +83,36 @@ class Integration(unittest.TestCase):
             uca.write_text(original)
             env = {"XDG_DATA_HOME": d + "/s", "XDG_CONFIG_HOME": d + "/c"}
             with mock.patch.dict("os.environ", env), mock.patch("builtins.print"), \
-                    mock.patch.object(pasar.subprocess, "run"):
+                    mock.patch.object(pasar.subprocess, "run"), \
+                    mock.patch.object(pasar.shutil, "which", lambda n: "/usr/bin/" + n if n != "pasar" else None), \
+                    mock.patch.object(pasar, "command_path", lambda: d + "/my pasar"):
                 pasar.integrate(True); pasar.integrate(True)
+                self.assertTrue((Path(d) / "s/nemo/actions/pasar.nemo_action").is_file())
+                fake = Path(d) / "my pasar"
+                fake.write_text('#!/bin/sh\nprintf "%s|" "$@"\n'); fake.chmod(0o755)
+                script = Path(d) / "s/nautilus/scripts" / pasar.T["menu"]
+                out = subprocess.Popen([str(script), "-a b.txt", "/x/c"], cwd="/", text=True,
+                                       stdout=subprocess.PIPE).communicate()[0]
+                self.assertEqual(out, "--window|//-a b.txt|/x/c|")
                 names = [a.findtext("name") for a in ET.parse(uca).getroot()]
                 self.assertEqual(names, ["mine", pasar.T["menu"]])
                 pasar.integrate(False)
             self.assertEqual(uca.read_text(), original)
             self.assertEqual([p for p in (Path(d) / "s").rglob("*") if p.is_file()], [])
+
+
+class Firewall(unittest.TestCase):
+    def hint(self, ufw, active):
+        result = mock.Mock(returncode=0 if active else 3)
+        with mock.patch.object(pasar.Path, "read_text", return_value=ufw), \
+                mock.patch.object(pasar.subprocess, "run", return_value=result):
+            return pasar.firewall_hint("10.0.5.7", 8765)
+
+    def test_hints(self):
+        self.assertIn("ufw allow from 10.0.5.0/24", self.hint("ENABLED=yes", True)[1])
+        self.assertEqual(self.hint("ENABLED=no", True), ("firewalld", "sudo firewall-cmd --add-rich-rule='rule "
+                         'family="ipv4" source address="10.0.5.0/24" port port="8765" protocol="tcp" accept\''))
+        self.assertIsNone(self.hint("ENABLED=no", False))
 
 
 class Notifications(unittest.TestCase):

@@ -26,7 +26,7 @@ chmod +x ~/.local/bin/pasar
 ```
 
 The last line is optional: it adds an app menu icon and a **Send to phone** right-click entry in
-Dolphin and Thunar. Undo it with `pasar --uninstall`.
+Dolphin, Thunar, Nemo and Nautilus (GNOME Files, inside the **Scripts** submenu). Undo it with `pasar --uninstall`.
 
 If your shell cannot find `pasar`, add `~/.local/bin` to your `PATH`.
 
@@ -57,6 +57,10 @@ Optional extras: `wl-clipboard` or `xclip` for the clipboard, `notify-send` (lib
 - A firewall may be blocking port 8765. With ufw, adjusting the network to yours:
   ```sh
   sudo ufw allow from 192.168.1.0/24 to any port 8765 proto tcp
+  ```
+  With firewalld, until the next restart:
+  ```sh
+  sudo firewall-cmd --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="8765" protocol="tcp" accept'
   ```
 - On a VPN, pass your Wi-Fi address with `--ip`.
 

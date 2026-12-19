@@ -1,0 +1,40 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.8", "3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: sudo apt-get update && sudo apt-get install -y zbar-tools
+      - run: python tests/test_pasar.py -v
+  distro:
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:stable
+            setup: apt-get update && apt-get install -y python3 zbar-tools
+          - image: fedora:latest
+            setup: dnf install -y python3 zbar
+          - image: opensuse/tumbleweed
+            setup: zypper --non-interactive install python3 zbar tar gzip
+          - image: archlinux:latest
+            setup: pacman -Syu --noconfirm python zbar
+    steps:
+      - run: ${{ matrix.setup }}
+      - uses: actions/checkout@v7
+      - run: python3 tests/test_pasar.py -v

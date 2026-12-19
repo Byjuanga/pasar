@@ -22,10 +22,10 @@ ES = {
     "open": "Abrir", "show": "Ver en la carpeta",
     "menu": "Pasar al móvil", "receive": "Pasa archivos y texto entre el ordenador y el móvil",
     "noterm": "No encuentro ninguna terminal.", "hold": "Pulsa Enter para cerrar.",
-    "installed": "Listo: icono en el menú y clic derecho en Dolphin y Thunar.", "removed": "Integración quitada.",
+    "installed": "Listo: icono en el menú y clic derecho en tu gestor de archivos.", "removed": "Integración quitada.",
     "nonet": "No encuentro tu red local. Conéctate a la wifi o usa --ip.",
     "nobind": "No puedo abrir el servidor en", "zip": "Comprimiendo",
-    "firewall": "¿El móvil no carga la página? Tienes ufw activo y puede estar bloqueándola.\n  Para permitirla solo desde tu red local:",
+    "firewall": "¿El móvil no carga la página? Tienes {} activo y puede estar bloqueándola.\n  Para permitirla solo desde tu red local:",
     "connected": "Conectado con",
     "download": "Descargar en el móvil", "upload": "Enviar al ordenador",
     "choose": "Elegir archivos", "message": "Escribe un texto o pega un enlace",
@@ -44,10 +44,10 @@ EN = {
     "open": "Open", "show": "Show in folder",
     "menu": "Send to phone", "receive": "Move files and text between your computer and your phone",
     "noterm": "Cannot find a terminal.", "hold": "Press Enter to close.",
-    "installed": "Done: app menu icon and right-click in Dolphin and Thunar.", "removed": "Integration removed.",
+    "installed": "Done: app menu icon and right-click in your file manager.", "removed": "Integration removed.",
     "nonet": "Cannot find your local network. Connect to Wi-Fi or use --ip.",
     "nobind": "Cannot open the server on", "zip": "Compressing",
-    "firewall": "Phone not loading the page? ufw is active and may be blocking it.\n  To allow it from your local network only:",
+    "firewall": "Phone not loading the page? {} is active and may be blocking it.\n  To allow it from your local network only:",
     "connected": "Connected to",
     "download": "Download to your phone", "upload": "Send to the computer",
     "choose": "Choose files", "message": "Type some text or paste a link",
@@ -560,8 +560,9 @@ def notify(items):
 
 # ---------- desktop integration ----------
 TERMINALS = {"kitty": ["--class", "pasar", "-o", "font_size=9"], "foot": [], "alacritty": ["-e"], "ghostty": ["-e"],
-             "konsole": ["-e"], "gnome-terminal": ["--"], "ptyxis": ["--"], "wezterm": ["start", "--"],
-             "xfce4-terminal": ["-x"], "xterm": ["-e"]}
+             "konsole": ["-e"], "gnome-terminal": ["--"], "ptyxis": ["--new-window", "--"], "kgx": ["--"], "wezterm": ["start", "--"],
+             "xfce4-terminal": ["-x"], "xterm": ["-e"],
+             "x-terminal-emulator": ["-e"]}
 
 
 def command_path():
@@ -591,7 +592,8 @@ UCA = re.compile(r"\s*<action>(?:(?!</action>).)*<unique-id>pasar-send</unique-i
 
 
 def integrate(install):
-    """Add or remove the app menu icon and the Dolphin and Thunar right-click entries."""
+    """Add or remove the app menu icon and the right-click entries of the file managers."""
+    import shlex
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     cmd = command_path()
@@ -610,6 +612,16 @@ def integrate(install):
             f"[Desktop Action send]\nName={EN['menu']}\nName[es]={ES['menu']}\nIcon=pasar\n"
             f"Exec={quoted} --window %F\n",
     }
+    nemo = data / "nemo/actions/pasar.nemo_action"
+    scripts = [data / "nautilus/scripts" / t["menu"] for t in (ES, EN)]
+    if shutil.which("nemo") or not install:
+        files[nemo] = (f"[Nemo Action]\nName={EN['menu']}\nName[es]={ES['menu']}\nExec={quoted} --window %F\n"
+                       "Icon-Name=pasar\nSelection=notnone\nExtensions=any;\nQuote=double\n")
+    if shutil.which("nautilus") or not install:
+        # Nautilus may pass names relative to the current folder
+        for script in scripts if not install else [data / "nautilus/scripts" / T["menu"]]:
+            files[script] = ('#!/bin/sh\nfor f do\n  shift\n  case $f in /*) ;; *) f=$PWD/$f ;; esac\n'
+                             f'  set -- "$@" "$f"\ndone\nexec {shlex.quote(cmd)} --window "$@"\n')
     for path, content in files.items():
         if install:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -617,7 +629,9 @@ def integrate(install):
         elif path.exists():
             path.unlink()
     if install:
-        menu.chmod(0o755)  # Dolphin ignores user menus that are not executable
+        for path in [menu, *scripts]:  # ignored by Dolphin and Nautilus if not executable
+            if path in files:
+                path.chmod(0o755)
 
     uca = config / "Thunar/uca.xml"
     system = Path("/etc/xdg/Thunar/uca.xml")
@@ -626,7 +640,6 @@ def integrate(install):
         old = source.read_text()
         new = UCA.sub("", old)
         if install and "</actions>" in new:
-            import shlex
             action = ("\n<action>\n\t<icon>pasar</icon>\n"
                       f"\t<name>{T['menu']}</name>\n\t<unique-id>pasar-send</unique-id>\n"
                       f"\t<command>{html.escape(shlex.quote(cmd).replace('%', '%%'))} --window %F</command>\n"
@@ -647,11 +660,23 @@ def integrate(install):
     print(T["installed"] if install else T["removed"])
 
 
-def ufw_active():
+def firewall_hint(ip, port):
+    """Return (firewall name, command that lets the local network in), or None."""
+    net = ip.rsplit(".", 1)[0] + ".0/24"
     try:
-        return "ENABLED=yes" in Path("/etc/ufw/ufw.conf").read_text()
+        if "ENABLED=yes" in Path("/etc/ufw/ufw.conf").read_text():
+            return "ufw", f"sudo ufw allow from {net} to any port {port} proto tcp"
     except OSError:
-        return False
+        pass
+    try:
+        if subprocess.run(["systemctl", "is-active", "--quiet", "firewalld"],
+                          stderr=subprocess.DEVNULL, timeout=3).returncode == 0:
+            # Without --permanent, the rule disappears on the next restart
+            return "firewalld", ("sudo firewall-cmd --add-rich-rule='rule family=\"ipv4\" "
+                                 f"source address=\"{net}\" port port=\"{port}\" protocol=\"tcp\" accept'")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
 
 
 def main():
@@ -735,9 +760,9 @@ def run(a):
                 now = time.monotonic()
                 if not hinted and not app.seen and now - start > 15:
                     hinted = True
-                    if ufw_active():
-                        net = ip.rsplit(".", 1)[0] + ".0/24"
-                        app.log(f"{T['firewall']}\n  sudo ufw allow from {net} to any port {port} proto tcp\n")
+                    hint = firewall_hint(ip, port)
+                    if hint:
+                        app.log(f"{T['firewall'].format(hint[0])}\n  {hint[1]}\n")
                 if app.received and not app.active and now - app.last > 1:  # group several files
                     items, app.received = app.received, []
                     notify(items)

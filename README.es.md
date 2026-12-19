@@ -26,7 +26,7 @@ chmod +x ~/.local/bin/pasar
 ```
 
 La última línea es opcional: añade un icono al menú de aplicaciones y **Pasar al móvil** al clic
-derecho de Dolphin y Thunar. Se quita con `pasar --uninstall`.
+derecho de Dolphin, Thunar, Nemo y Nautilus (Archivos de GNOME, dentro de **Scripts**). Se quita con `pasar --uninstall`.
 
 Si la terminal no encuentra `pasar`, añade `~/.local/bin` a tu `PATH`.
 
@@ -57,6 +57,10 @@ Extras opcionales: `wl-clipboard` o `xclip` para el portapapeles y `notify-send`
 - Puede que un cortafuegos bloquee el puerto 8765. Con ufw, cambiando la red por la tuya:
   ```sh
   sudo ufw allow from 192.168.1.0/24 to any port 8765 proto tcp
+  ```
+  Con firewalld, hasta el próximo reinicio:
+  ```sh
+  sudo firewall-cmd --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="8765" protocol="tcp" accept'
   ```
 - Con una VPN, indica la dirección de tu wifi con `--ip`.
 
