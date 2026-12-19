@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.8", "3.11", "3.14"]
+        python: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -26,6 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - image: python:3.8-slim-bookworm  # oldest supported version
+            setup: apt-get update && apt-get install -y zbar-tools
           - image: debian:stable
             setup: apt-get update && apt-get install -y python3 zbar-tools
           - image: fedora:latest
